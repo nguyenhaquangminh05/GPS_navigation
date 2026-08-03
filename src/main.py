@@ -3,8 +3,9 @@ import csv
 import os
 import time
 import threading
+from collections import deque
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import serial
 import pynmea2
@@ -17,13 +18,12 @@ from sensor_msgs.msg import NavSatFix, NavSatStatus
 # CONFIG
 # =========================================================
 
-# 1 cổng nhận RTCM từ RF
-COM_RTCM_IN = "/dev/ttyUSB2"
+# 1 port to receive RTCM from RF
+COM_RTCM_IN = "/dev/serial/by-id/usb-FTDI_FT231X_USB_UART_D30GLMQV-if00-port0"
 
-# 2 rover
-COM_FRONT_ROVER = "/dev/ttyACM1"
-COM_REAR_ROVER = "/dev/ttyUSB0"
-
+# 2 rovers
+COM_FRONT_ROVER = "/dev/serial/by-id/usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00"
+COM_REAR_ROVER = "/dev/serial/by-id/usb-1a86_5523-if00-port0"
 BAUD_RTCM_IN = 57600
 BAUD_ROVER = 57600
 
@@ -32,17 +32,24 @@ TOPIC_REAR = "/gps/rear/fix"
 
 PRINT_ALL_NMEA = False
 
-# Chỉ publish khi front + rear có cùng UTC GGA
-SYNC_TIMEOUT_SEC = 0.50      # nếu 1 bên bị chậm quá thì bỏ mẫu cũ
+# Only publish when front + rear have matching UTC from GGA
+SYNC_TIMEOUT_SEC = 0.50
 SERIAL_RETRY_SEC = 2.0
 READ_CHUNK_SIZE = 4096
 
-# Nếu muốn chỉ publish khi cả 2 đều RTK FIX thì bật True
+# Set to True to only publish when both have RTK FIX
 PUBLISH_ONLY_WHEN_BOTH_RTK_FIX = False
 
-# Log RTK FIX ra CSV
-CSV_FRONT_PATH = "gps_front_path.csv"
-CSV_BASE_PATH = "gps_base_path.csv"   # ghi dữ liệu từ rover rear vào file base
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+
+# Log RTK FIX to CSV
+CSV_FRONT_PATH = os.path.join(DATA_DIR, "gps_front_path.csv")
+CSV_BASE_PATH = os.path.join(DATA_DIR, "gps_base_path.csv")
+
+# Dedicated RTCM TX buffer for each rover
+MAX_RTCM_BUFFER_BYTES = 512 * 1024   # 512 KB per rover
+RTCM_QUEUE_WAIT_SEC = 0.1
 
 
 # =========================================================
@@ -83,9 +90,9 @@ def fix_quality_to_text(fix: int) -> str:
 
 def utc_key_from_timestamp(ts) -> str:
     """
-    Lấy key đồng bộ từ timestamp NMEA.
-    Ưu tiên có phần microsecond để phân biệt khi GPS output >1Hz.
-    Ví dụ:
+    Get synchronization key from NMEA timestamp.
+    Prioritizes microsecond part to distinguish when GPS output > 1Hz.
+    Example:
       12:34:56.00 -> "123456000000"
       12:34:56.20 -> "123456200000"
     """
@@ -98,7 +105,7 @@ def utc_key_from_timestamp(ts) -> str:
 
 
 def navsat_status_from_fix_quality(fix_quality: int) -> int:
-    if fix_quality in (4, 5):   # RTK FIX / RTK FLOAT
+    if fix_quality in (4, 5):
         return NavSatStatus.STATUS_GBAS_FIX
     if fix_quality in (1, 2, 3):
         return NavSatStatus.STATUS_FIX
@@ -106,10 +113,6 @@ def navsat_status_from_fix_quality(fix_quality: int) -> int:
 
 
 def estimate_covariance_from_hdop(hdop: float):
-    """
-    Estimate rất thô từ HDOP.
-    Nếu sau này bạn có eph/epv thật thì thay chỗ này.
-    """
     hdop = max(hdop, 0.5)
     horiz_var = hdop * hdop
     vert_var = (2.0 * hdop) * (2.0 * hdop)
@@ -136,6 +139,12 @@ class RoverSerial:
         self.rx_nmea_lines = 0
         self.tx_rtcm_bytes = 0
 
+        # Dedicated RTCM buffer for this rover
+        self.tx_queue = deque()
+        self.tx_cond = threading.Condition()
+        self.tx_buffered_bytes = 0
+        self.tx_dropped_bytes = 0
+
     def open(self):
         with self.lock:
             if self.ser is None:
@@ -160,14 +169,127 @@ class RoverSerial:
         if self.ser is None:
             self.open()
 
-    def write_rtcm(self, data: bytes) -> int:
-        with self.lock:
-            if self.ser is None:
-                raise serial.SerialException(f"{self.name}: serial not open")
-            written = self.ser.write(data)
-            self.tx_rtcm_bytes += int(written)
-            return int(written)
+    # -----------------------------
+    # RTCM BUFFERING
+    # -----------------------------
+    def enqueue_rtcm(self, data: bytes):
+        if not data:
+            return
 
+        chunk = bytes(data)
+
+        with self.tx_cond:
+            # If full, drop the oldest chunk to make room for the new one
+            while self.tx_queue and (self.tx_buffered_bytes + len(chunk) > MAX_RTCM_BUFFER_BYTES):
+                old = self.tx_queue.popleft()
+                self.tx_buffered_bytes -= len(old)
+                self.tx_dropped_bytes += len(old)
+
+            # If the new chunk is still too large, drop it
+            if self.tx_buffered_bytes + len(chunk) > MAX_RTCM_BUFFER_BYTES:
+                self.tx_dropped_bytes += len(chunk)
+                self.logger.warn(
+                    f"[{self.name}] RTCM buffer overflow, dropped incoming {len(chunk)} bytes"
+                )
+                return
+
+            self.tx_queue.append(chunk)
+            self.tx_buffered_bytes += len(chunk)
+            self.tx_cond.notify()
+
+    def requeue_rtcm_front(self, data: bytes):
+        if not data:
+            return
+
+        chunk = bytes(data)
+
+        with self.tx_cond:
+            if self.tx_buffered_bytes + len(chunk) > MAX_RTCM_BUFFER_BYTES:
+                self.tx_dropped_bytes += len(chunk)
+                self.logger.warn(
+                    f"[{self.name}] RTCM requeue overflow, dropped {len(chunk)} bytes"
+                )
+                return
+
+            self.tx_queue.appendleft(chunk)
+            self.tx_buffered_bytes += len(chunk)
+            self.tx_cond.notify()
+
+    def pop_rtcm_chunk(self, timeout_sec: float = RTCM_QUEUE_WAIT_SEC) -> Optional[bytes]:
+        end_time = time.time() + timeout_sec
+
+        with self.tx_cond:
+            while not self.tx_queue:
+                remain = end_time - time.time()
+                if remain <= 0:
+                    return None
+                self.tx_cond.wait(timeout=remain)
+
+            chunk = self.tx_queue.popleft()
+            self.tx_buffered_bytes -= len(chunk)
+            return chunk
+
+    def get_tx_queue_stats(self) -> Tuple[int, int, int]:
+        with self.tx_cond:
+            return self.tx_buffered_bytes, len(self.tx_queue), self.tx_dropped_bytes
+
+    def rtcm_writer_loop(self, stop_event: threading.Event):
+        while rclpy.ok() and not stop_event.is_set():
+            chunk = None
+            offset = 0
+
+            try:
+                chunk = self.pop_rtcm_chunk(timeout_sec=RTCM_QUEUE_WAIT_SEC)
+                if chunk is None:
+                    continue
+
+                self.ensure_open()
+
+                while offset < len(chunk):
+                    with self.lock:
+                        if self.ser is None:
+                            raise serial.SerialException(f"{self.name}: serial not open")
+
+                        written = self.ser.write(chunk[offset:])
+
+                    if written is None:
+                        written = 0
+
+                    if written <= 0:
+                        raise serial.SerialTimeoutException(
+                            f"{self.name}: write timeout / wrote 0 bytes"
+                        )
+
+                    written = int(written)
+                    offset += written
+                    self.tx_rtcm_bytes += written
+
+            except serial.SerialTimeoutException as e:
+                self.logger.warn(f"[{self.name}] RTCM writer timeout: {e}")
+                self.close()
+
+                # push unwritten part back to the front of the queue
+                if chunk is not None and offset < len(chunk):
+                    self.requeue_rtcm_front(chunk[offset:])
+
+                time.sleep(SERIAL_RETRY_SEC)
+
+            except serial.SerialException as e:
+                self.logger.error(f"[{self.name}] RTCM writer serial error: {e}")
+                self.close()
+
+                if chunk is not None and offset < len(chunk):
+                    self.requeue_rtcm_front(chunk[offset:])
+
+                time.sleep(SERIAL_RETRY_SEC)
+
+            except Exception as e:
+                self.logger.error(f"[{self.name}] RTCM writer unexpected error: {e}")
+                time.sleep(0.5)
+
+    # -----------------------------
+    # NMEA READ
+    # -----------------------------
     def readline(self) -> Optional[str]:
         with self.lock:
             if self.ser is None:
@@ -207,7 +329,7 @@ class DualGpsHeadingNode(Node):
         self.front_rover = RoverSerial("front", COM_FRONT_ROVER, BAUD_ROVER, self.get_logger())
         self.rear_rover = RoverSerial("rear", COM_REAR_ROVER, BAUD_ROVER, self.get_logger())
 
-        # buffer đồng bộ theo UTC
+        # Buffer synchronized by UTC
         self.front_buffer: Dict[str, GgaFrame] = {}
         self.rear_buffer: Dict[str, GgaFrame] = {}
         self.buffer_lock = threading.Lock()
@@ -220,8 +342,15 @@ class DualGpsHeadingNode(Node):
         # threads
         self.threads = [
             threading.Thread(target=self.rtcm_broadcast_thread, daemon=True),
+
+            # 2 independent RTCM writer threads
+            threading.Thread(target=self.front_rover.rtcm_writer_loop, args=(self.stop_event,), daemon=True),
+            threading.Thread(target=self.rear_rover.rtcm_writer_loop, args=(self.stop_event,), daemon=True),
+
+            # 2 independent NMEA reader threads
             threading.Thread(target=self.rover_read_thread, args=(self.front_rover, "front"), daemon=True),
             threading.Thread(target=self.rover_read_thread, args=(self.rear_rover, "rear"), daemon=True),
+
             threading.Thread(target=self.sync_publish_thread, daemon=True),
         ]
 
@@ -310,9 +439,6 @@ class DualGpsHeadingNode(Node):
                 if self.rtcm_ser is None:
                     self.open_rtcm_input()
 
-                self.front_rover.ensure_open()
-                self.rear_rover.ensure_open()
-
                 with self.rtcm_lock:
                     if self.rtcm_ser is None:
                         raise serial.SerialException("RTCM input not open")
@@ -321,22 +447,10 @@ class DualGpsHeadingNode(Node):
                 if data:
                     self.rtcm_in_bytes += len(data)
 
-                    # broadcast cùng một block sang cả 2 rover
-                    try:
-                        self.front_rover.write_rtcm(data)
-                    except serial.SerialTimeoutException:
-                        self.get_logger().warn("[front] Write timeout while sending RTCM")
-                    except serial.SerialException as e:
-                        self.get_logger().error(f"[front] RTCM write serial error: {e}")
-                        self.front_rover.close()
-
-                    try:
-                        self.rear_rover.write_rtcm(data)
-                    except serial.SerialTimeoutException:
-                        self.get_logger().warn("[rear] Write timeout while sending RTCM")
-                    except serial.SerialException as e:
-                        self.get_logger().error(f"[rear] RTCM write serial error: {e}")
-                        self.rear_rover.close()
+                    # Do not write directly.
+                    # Push to 2 independent buffers only.
+                    self.front_rover.enqueue_rtcm(data)
+                    self.rear_rover.enqueue_rtcm(data)
 
                 self.print_stats_if_needed()
                 time.sleep(0.002)
@@ -372,10 +486,6 @@ class DualGpsHeadingNode(Node):
                     gga = self.parse_gga(source, line)
                     if gga is not None:
                         self.store_gga(gga)
-
-                # nếu muốn debug thêm RMC thì mở đoạn dưới
-                # elif line.startswith("$GNRMC") or line.startswith("$GPRMC"):
-                #     self.handle_rmc(source, line)
 
             except serial.SerialException as e:
                 self.get_logger().error(f"[{source}] Rover serial error: {e}")
@@ -431,21 +541,6 @@ class DualGpsHeadingNode(Node):
         except Exception as e:
             self.get_logger().warn(f"[{source}] GGA unexpected parse error: {e}")
             return None
-
-    def handle_rmc(self, source: str, line: str):
-        try:
-            msg = pynmea2.parse(line)
-            nmea_time = str(msg.timestamp) if getattr(msg, "timestamp", None) else ""
-            lat = float(msg.latitude) if msg.latitude not in [None, ""] else 0.0
-            lon = float(msg.longitude) if msg.longitude not in [None, ""] else 0.0
-            status_char = getattr(msg, "status", "")
-            rmc_status = "VALID" if status_char == "A" else "INVALID"
-
-            self.get_logger().info(
-                f"[{source}][RMC] utc={nmea_time} lat={lat:.8f} lon={lon:.8f} status={rmc_status}"
-            )
-        except Exception:
-            pass
 
     # -----------------------------------------------------
     # BUFFER
@@ -510,7 +605,6 @@ class DualGpsHeadingNode(Node):
                         )
                         continue
 
-                # Quan trọng: dùng cùng 1 ROS stamp cho cả 2 topic
                 stamp = self.get_clock().now().to_msg()
 
                 front_msg = self.make_navsatfix_msg(front_gga, stamp)
@@ -561,11 +655,16 @@ class DualGpsHeadingNode(Node):
         if now - self.last_stats_time < 5.0:
             return
 
+        f_q_bytes, f_q_chunks, f_drop = self.front_rover.get_tx_queue_stats()
+        r_q_bytes, r_q_chunks, r_drop = self.rear_rover.get_tx_queue_stats()
+
         self.get_logger().info(
             "[STATS] "
             f"RTCM in={self.rtcm_in_bytes} bytes | "
-            f"front rtcm out={self.front_rover.tx_rtcm_bytes} bytes, nmea lines={self.front_rover.rx_nmea_lines} | "
-            f"rear rtcm out={self.rear_rover.tx_rtcm_bytes} bytes, nmea lines={self.rear_rover.rx_nmea_lines}"
+            f"front rtcm out={self.front_rover.tx_rtcm_bytes} bytes, "
+            f"front q={f_q_bytes} bytes/{f_q_chunks} chunks, dropped={f_drop}, nmea lines={self.front_rover.rx_nmea_lines} | "
+            f"rear rtcm out={self.rear_rover.tx_rtcm_bytes} bytes, "
+            f"rear q={r_q_bytes} bytes/{r_q_chunks} chunks, dropped={r_drop}, nmea lines={self.rear_rover.rx_nmea_lines}"
         )
         self.last_stats_time = now
 

@@ -23,8 +23,8 @@ def detect_lat_lon_columns(df):
     if {"lat", "lon"}.issubset(df.columns):
         return "lat", "lon"
     raise ValueError(
-        "Không tìm thấy cột tọa độ. Cần một trong 2 cặp: "
-        "('latitude','longitude') hoặc ('lat','lon')."
+        "Coordinate columns not found. Need one of the pairs: "
+        "('latitude','longitude') or ('lat','lon')."
     )
 
 
@@ -36,7 +36,7 @@ def load_track(file_path):
     track[lon_col] = pd.to_numeric(track[lon_col], errors="coerce")
     track = track.dropna(subset=[lat_col, lon_col])
     if track.empty:
-        raise ValueError("Không có điểm GPS hợp lệ để vẽ.")
+        raise ValueError("No valid GPS points to plot.")
 
     lat0 = track[lat_col].iloc[0]
     lon0 = track[lon_col].iloc[0]
@@ -45,10 +45,10 @@ def load_track(file_path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Vẽ quỹ đạo GPS từ file CSV.")
-    parser.add_argument("--input", default="gps_rear_path.csv", help="Đường dẫn file CSV đầu vào")
-    parser.add_argument("--output", default="gps_trajectory1.png", help="Tên file ảnh đầu ra")
-    parser.add_argument("--show", action="store_true", help="Hiển thị biểu đồ trên màn hình")
+    parser = argparse.ArgumentParser(description="Plot GPS trajectory from CSV file.")
+    parser.add_argument("--input", default="../data/gps_front_path.csv", help="Input CSV file path")
+    parser.add_argument("--output", default="gps_trajectory1.png", help="Output image file name")
+    parser.add_argument("--show", action="store_true", help="Display the plot on screen")
     args = parser.parse_args()
 
     track = load_track(args.input)
@@ -66,7 +66,7 @@ def main():
     plt.tight_layout()
 
     plt.savefig(args.output, dpi=150)
-    print(f"Đã lưu ảnh quỹ đạo: {args.output}")
+    print(f"Saved trajectory image to: {args.output}")
 
     if args.show:
         plt.show()
